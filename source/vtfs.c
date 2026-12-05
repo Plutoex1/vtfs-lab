@@ -6,6 +6,9 @@
 #include <linux/list.h>
 #include <linux/limits.h>
 #include <linux/mutex.h>
+#include <linux/pagemap.h>
+#include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 
 #define VTFS_MAGIC 0x76544653
 #define VTFS_ROOT_INO 1000
@@ -25,8 +28,124 @@ struct vtfs_state {
 
 static const struct inode_operations vtfs_dir_inode_ops;
 static const struct file_operations vtfs_dir_file_ops;
-static const struct file_operations vtfs_empty_file_ops = {
+static int vtfs_resize(struct inode *inode, loff_t size)
+{
+    loff_t old_size = i_size_read(inode);
+    void *data;
+
+    if (size < 0 || size > inode->i_sb->s_maxbytes || (u64)size > SIZE_MAX)
+        return -EFBIG;
+
+    if (size == 0) {
+        kvfree(inode->i_private);
+        inode->i_private = NULL;
+    } else if (size > old_size) {
+        data = kvrealloc(inode->i_private, size, GFP_KERNEL);
+        if (!data)
+            return -ENOMEM;
+
+        memset((char *)data + old_size, 0, size - old_size);
+        inode->i_private = data;
+    }
+
+    i_size_write(inode, size);
+    return 0;
+}
+
+static ssize_t vtfs_read(struct file *file, char __user *buffer,
+                         size_t count, loff_t *offset)
+{
+    struct inode *inode = file_inode(file);
+    ssize_t result;
+
+    inode_lock_shared(inode);
+    result = simple_read_from_buffer(buffer, count, offset,
+                                     inode->i_private, i_size_read(inode));
+    inode_unlock_shared(inode);
+
+    return result;
+}
+
+static ssize_t vtfs_write(struct file *file, const char __user *buffer,
+                          size_t count, loff_t *offset)
+{
+    struct inode *inode = file_inode(file);
+    loff_t pos, end;
+    void *input;
+    ssize_t result;
+
+    if (!count)
+        return 0;
+
+    input = vmemdup_user(buffer, count);
+    if (IS_ERR(input))
+        return PTR_ERR(input);
+
+    inode_lock(inode);
+    pos = (file->f_flags & O_APPEND) ? i_size_read(inode) : *offset;
+    if (pos < 0 || pos > inode->i_sb->s_maxbytes ||
+        count > inode->i_sb->s_maxbytes - pos) {
+        result = -EFBIG;
+        goto out;
+    }
+
+    end = pos + count;
+    if (end > i_size_read(inode)) {
+        result = vtfs_resize(inode, end);
+        if (result)
+            goto out;
+    }
+
+    memcpy((char *)inode->i_private + pos, input, count);
+    *offset = end;
+    inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
+    result = count;
+
+out:
+    inode_unlock(inode);
+    kvfree(input);
+    return result;
+}
+
+static int vtfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+                        struct iattr *attrs)
+{
+    struct inode *inode = d_inode(dentry);
+    int error = setattr_prepare(idmap, dentry, attrs);
+
+    if (error)
+        return error;
+
+    if (attrs->ia_valid & ATTR_SIZE) {
+        error = vtfs_resize(inode, attrs->ia_size);
+        if (error)
+            return error;
+    }
+
+    setattr_copy(idmap, inode, attrs);
+    return 0;
+}
+
+static const struct inode_operations vtfs_file_inode_ops = {
+    .setattr = vtfs_setattr,
+};
+
+static const struct file_operations vtfs_file_ops = {
     .owner = THIS_MODULE,
+    .llseek = generic_file_llseek,
+    .read = vtfs_read,
+    .write = vtfs_write,
+};
+
+static void vtfs_evict_inode(struct inode *inode)
+{
+    truncate_inode_pages_final(&inode->i_data);
+    clear_inode(inode);
+    kvfree(inode->i_private);
+}
+
+static const struct super_operations vtfs_super_ops = {
+    .evict_inode = vtfs_evict_inode,
 };
 
 static struct inode *vtfs_child_inode(struct inode *parent, umode_t mode,
@@ -46,7 +165,8 @@ static struct inode *vtfs_child_inode(struct inode *parent, umode_t mode,
         inode->i_op = &vtfs_dir_inode_ops;
         inode->i_fop = &vtfs_dir_file_ops;
     } else {
-        inode->i_fop = &vtfs_empty_file_ops;
+        inode->i_op = &vtfs_file_inode_ops;
+        inode->i_fop = &vtfs_file_ops;
     }
 
     return inode;
@@ -258,6 +378,7 @@ static int vtfs_fill_super(struct super_block *sb, struct fs_context *fc)
     state->next_ino = 1003;
     sb->s_fs_info = state;
 
+    sb->s_op = &vtfs_super_ops;
     sb->s_magic = VTFS_MAGIC;
     sb->s_maxbytes = MAX_LFS_FILESIZE;
 
