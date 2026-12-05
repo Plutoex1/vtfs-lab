@@ -6,23 +6,70 @@
 #define VTFS_MAGIC 0x76544653
 #define VTFS_ROOT_INO 1000
 
+static const struct inode_operations vtfs_dir_inode_ops;
+
 static int vtfs_iterate(struct file *file, struct dir_context *ctx)
 {
     if (!dir_emit_dots(file, ctx))
         return 0;
 
-    if (ctx->pos == 2 && dir_emit(ctx, "test.txt", 8, 1001, DT_REG))
+    if (file_inode(file)->i_ino != VTFS_ROOT_INO)
+        return 0;
+
+    if (ctx->pos == 2) {
+        if (!dir_emit(ctx, "test.txt", 8, 1001, DT_REG))
+            return 0;
+        ctx->pos++;
+    }
+
+    if (ctx->pos == 3 && dir_emit(ctx, "dir", 3, 1002, DT_DIR))
         ctx->pos++;
 
     return 0;
 }
 
-static const struct inode_operations vtfs_dir_inode_ops = {
-    .lookup = simple_lookup,
-};
-
 static const struct file_operations vtfs_dir_file_ops = {
     .iterate_shared = vtfs_iterate,
+};
+
+static struct dentry *vtfs_lookup(struct inode *parent, struct dentry *child,
+                                 unsigned int flags)
+{
+    struct inode *inode;
+    const char *name = child->d_name.name;
+    umode_t mode;
+    unsigned long ino;
+
+    if (parent->i_ino == VTFS_ROOT_INO && !strcmp(name, "test.txt")) {
+        mode = S_IFREG | 0644;
+        ino = 1001;
+    } else if (parent->i_ino == VTFS_ROOT_INO && !strcmp(name, "dir")) {
+        mode = S_IFDIR | 0755;
+        ino = 1002;
+    } else {
+        d_add(child, NULL);
+        return NULL;
+    }
+
+    inode = new_inode(parent->i_sb);
+    if (!inode)
+        return ERR_PTR(-ENOMEM);
+
+    inode_init_owner(&nop_mnt_idmap, inode, parent, mode);
+    inode->i_ino = ino;
+
+    if (S_ISDIR(mode)) {
+        set_nlink(inode, 2);
+        inode->i_op = &vtfs_dir_inode_ops;
+        inode->i_fop = &vtfs_dir_file_ops;
+    }
+
+    d_add(child, inode);
+    return NULL;
+}
+
+static const struct inode_operations vtfs_dir_inode_ops = {
+    .lookup = vtfs_lookup,
 };
 
 static int vtfs_fill_super(struct super_block *sb, struct fs_context *fc)
