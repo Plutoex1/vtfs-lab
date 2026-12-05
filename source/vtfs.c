@@ -6,6 +6,25 @@
 #define VTFS_MAGIC 0x76544653
 #define VTFS_ROOT_INO 1000
 
+static int vtfs_iterate(struct file *file, struct dir_context *ctx)
+{
+    if (!dir_emit_dots(file, ctx))
+        return 0;
+
+    if (ctx->pos == 2 && dir_emit(ctx, "test.txt", 8, 1001, DT_REG))
+        ctx->pos++;
+
+    return 0;
+}
+
+static const struct inode_operations vtfs_dir_inode_ops = {
+    .lookup = simple_lookup,
+};
+
+static const struct file_operations vtfs_dir_file_ops = {
+    .iterate_shared = vtfs_iterate,
+};
+
 static int vtfs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
     struct inode *root;
@@ -20,6 +39,8 @@ static int vtfs_fill_super(struct super_block *sb, struct fs_context *fc)
     inode_init_owner(&nop_mnt_idmap, root, NULL, S_IFDIR | 0755);
     root->i_ino = VTFS_ROOT_INO;
     set_nlink(root, 2);
+    root->i_op = &vtfs_dir_inode_ops;
+    root->i_fop = &vtfs_dir_file_ops;
 
     sb->s_root = d_make_root(root);
     if (!sb->s_root)
