@@ -3,14 +3,21 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/list.h>
+#include <linux/limits.h>
 
 #define VTFS_MAGIC 0x76544653
 #define VTFS_ROOT_INO 1000
 
-static const char *const vtfs_names[] = { "test.txt", "new_file.txt" };
+struct vtfs_entry {
+    struct list_head link;
+    struct inode *inode;
+    char name[NAME_MAX + 1];
+};
 
 struct vtfs_state {
-    umode_t modes[ARRAY_SIZE(vtfs_names)];
+    struct list_head entries;
+    unsigned long next_ino;
 };
 
 static const struct inode_operations vtfs_dir_inode_ops;
@@ -18,21 +25,6 @@ static const struct file_operations vtfs_dir_file_ops;
 static const struct file_operations vtfs_empty_file_ops = {
     .owner = THIS_MODULE,
 };
-
-static int vtfs_file_slot(const struct inode *parent, const struct dentry *child)
-{
-    int slot;
-
-    if (parent->i_ino != VTFS_ROOT_INO)
-        return -ENOENT;
-
-    for (slot = 0; slot < ARRAY_SIZE(vtfs_names); slot++) {
-        if (!strcmp(child->d_name.name, vtfs_names[slot]))
-            return slot;
-    }
-
-    return -ENOENT;
-}
 
 static struct inode *vtfs_child_inode(struct inode *parent, umode_t mode,
                                      unsigned long ino)
@@ -43,8 +35,6 @@ static struct inode *vtfs_child_inode(struct inode *parent, umode_t mode,
         return NULL;
 
     inode_init_owner(&nop_mnt_idmap, inode, parent, mode);
-    inode->i_uid = parent->i_uid;
-    inode->i_gid = parent->i_gid;
     inode->i_ino = ino;
     simple_inode_init_ts(inode);
 
@@ -59,10 +49,54 @@ static struct inode *vtfs_child_inode(struct inode *parent, umode_t mode,
     return inode;
 }
 
+static struct vtfs_entry *vtfs_find(struct vtfs_state *state, const char *name)
+{
+    struct vtfs_entry *entry;
+
+    list_for_each_entry(entry, &state->entries, link) {
+        if (!strcmp(entry->name, name))
+            return entry;
+    }
+    return NULL;
+}
+
+static struct inode *vtfs_add_file(struct inode *parent, const char *name,
+                                  umode_t mode, unsigned long ino)
+{
+    struct vtfs_state *state = parent->i_sb->s_fs_info;
+    struct vtfs_entry *entry;
+
+    entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+    if (!entry)
+        return ERR_PTR(-ENOMEM);
+
+    if (strscpy(entry->name, name, sizeof(entry->name)) < 0) {
+        kfree(entry);
+        return ERR_PTR(-ENAMETOOLONG);
+    }
+
+    entry->inode = vtfs_child_inode(parent, mode, ino);
+    if (!entry->inode) {
+        kfree(entry);
+        return ERR_PTR(-ENOMEM);
+    }
+
+    list_add_tail(&entry->link, &state->entries);
+    return entry->inode;
+}
+
+static void vtfs_drop_entry(struct vtfs_entry *entry)
+{
+    list_del(&entry->link);
+    iput(entry->inode);
+    kfree(entry);
+}
+
 static int vtfs_iterate(struct file *file, struct dir_context *ctx)
 {
     struct inode *dir = file_inode(file);
     struct vtfs_state *state = dir->i_sb->s_fs_info;
+    struct vtfs_entry *entry;
 
     if (!dir_emit_dots(file, ctx) || dir->i_ino != VTFS_ROOT_INO)
         return 0;
@@ -70,18 +104,17 @@ static int vtfs_iterate(struct file *file, struct dir_context *ctx)
     if (ctx->pos == 2) {
         if (!dir_emit(ctx, "dir", 3, 1002, DT_DIR))
             return 0;
-        ctx->pos++;
+        ctx->pos = 1001;
     }
 
-    while (ctx->pos < 3 + ARRAY_SIZE(vtfs_names)) {
-        int slot = ctx->pos - 3;
-        const char *name = vtfs_names[slot];
+    list_for_each_entry(entry, &state->entries, link) {
+        unsigned long ino = entry->inode->i_ino;
 
-        if (state->modes[slot] &&
-            !dir_emit(ctx, name, strlen(name), 1001 + 2 * slot, DT_REG))
+        if (ino < ctx->pos)
+            continue;
+        if (!dir_emit(ctx, entry->name, strlen(entry->name), ino, DT_REG))
             return 0;
-
-        ctx->pos++;
+        ctx->pos = ino + 1;
     }
 
     return 0;
@@ -95,20 +128,23 @@ static struct dentry *vtfs_lookup(struct inode *parent, struct dentry *child,
                                  unsigned int flags)
 {
     struct vtfs_state *state = parent->i_sb->s_fs_info;
-    struct inode *inode;
-    int slot = vtfs_file_slot(parent, child);
+    struct inode *inode = NULL;
+    struct vtfs_entry *entry;
+    const char *name = child->d_name.name;
 
-    if (parent->i_ino == VTFS_ROOT_INO && !strcmp(child->d_name.name, "dir")) {
-        inode = vtfs_child_inode(parent, S_IFDIR | 0755, 1002);
-    } else if (slot >= 0 && state->modes[slot]) {
-        inode = vtfs_child_inode(parent, state->modes[slot], 1001 + 2 * slot);
-    } else {
-        d_add(child, NULL);
-        return NULL;
+    if (parent->i_ino == VTFS_ROOT_INO) {
+        if (!strcmp(name, "dir")) {
+            inode = vtfs_child_inode(parent, S_IFDIR | 0755, 1002);
+            if (!inode)
+                return ERR_PTR(-ENOMEM);
+        } else {
+            entry = vtfs_find(state, name);
+            if (entry) {
+                inode = entry->inode;
+                ihold(inode);
+            }
+        }
     }
-
-    if (!inode)
-        return ERR_PTR(-ENOMEM);
 
     d_add(child, inode);
     return NULL;
@@ -118,20 +154,20 @@ static int vtfs_create(struct mnt_idmap *idmap, struct inode *parent,
                        struct dentry *child, umode_t mode, bool excl)
 {
     struct vtfs_state *state = parent->i_sb->s_fs_info;
+    const char *name = child->d_name.name;
     struct inode *inode;
-    int slot = vtfs_file_slot(parent, child);
 
-    if (slot < 0)
-        return slot;
-    if (state->modes[slot])
+    if (parent->i_ino != VTFS_ROOT_INO)
+        return -EOPNOTSUPP;
+    if (!strcmp(name, "dir") || vtfs_find(state, name))
         return -EEXIST;
 
-    mode = S_IFREG | (mode & 0777);
-    inode = vtfs_child_inode(parent, mode, 1001 + 2 * slot);
-    if (!inode)
-        return -ENOMEM;
+    inode = vtfs_add_file(parent, name, S_IFREG | mode, state->next_ino);
+    if (IS_ERR(inode))
+        return PTR_ERR(inode);
 
-    state->modes[slot] = mode;
+    state->next_ino++;
+    ihold(inode);
     d_instantiate(child, inode);
     return 0;
 }
@@ -139,13 +175,17 @@ static int vtfs_create(struct mnt_idmap *idmap, struct inode *parent,
 static int vtfs_unlink(struct inode *parent, struct dentry *child)
 {
     struct vtfs_state *state = parent->i_sb->s_fs_info;
-    int slot = vtfs_file_slot(parent, child);
+    struct vtfs_entry *entry;
 
-    if (slot < 0 || !state->modes[slot])
+    if (parent->i_ino != VTFS_ROOT_INO)
         return -ENOENT;
 
-    state->modes[slot] = 0;
+    entry = vtfs_find(state, child->d_name.name);
+    if (!entry)
+        return -ENOENT;
+
     __simple_unlink(parent, child);
+    vtfs_drop_entry(entry);
     return 0;
 }
 
@@ -159,12 +199,14 @@ static int vtfs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
     struct inode *root;
     struct vtfs_state *state;
+    struct inode *test_inode;
 
     state = kzalloc(sizeof(*state), GFP_KERNEL);
     if (!state)
         return -ENOMEM;
 
-    state->modes[0] = S_IFREG | 0644;
+    INIT_LIST_HEAD(&state->entries);
+    state->next_ino = 1003;
     sb->s_fs_info = state;
 
     sb->s_magic = VTFS_MAGIC;
@@ -184,7 +226,8 @@ static int vtfs_fill_super(struct super_block *sb, struct fs_context *fc)
     if (!sb->s_root)
         return -ENOMEM;
 
-    return 0;
+    test_inode = vtfs_add_file(root, "test.txt", S_IFREG | 0644, 1001);
+    return PTR_ERR_OR_ZERO(test_inode);
 }
 
 static int vtfs_get_tree(struct fs_context *fc)
@@ -205,6 +248,14 @@ static int vtfs_init_fs_context(struct fs_context *fc)
 static void vtfs_kill_sb(struct super_block *sb)
 {
     struct vtfs_state *state = sb->s_fs_info;
+
+    struct vtfs_entry *entry;
+    struct vtfs_entry *next;
+
+    if (state) {
+        list_for_each_entry_safe(entry, next, &state->entries, link)
+            vtfs_drop_entry(entry);
+    }
 
     kill_anon_super(sb);
     kfree(state);
