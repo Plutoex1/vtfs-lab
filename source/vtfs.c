@@ -17,6 +17,7 @@ struct vtfs_entry {
     struct list_head link;
     struct inode *inode;
     unsigned long parent_ino;
+    loff_t dir_pos;
     char name[NAME_MAX + 1];
 };
 
@@ -24,6 +25,7 @@ struct vtfs_state {
     struct list_head entries;
     struct mutex lock;
     unsigned long next_ino;
+    loff_t next_dir_pos;
 };
 
 static const struct inode_operations vtfs_dir_inode_ops;
@@ -184,30 +186,44 @@ static struct vtfs_entry *vtfs_find(struct vtfs_state *state,
     return NULL;
 }
 
-static struct inode *vtfs_add_entry(struct inode *parent, const char *name,
-                                  umode_t mode, unsigned long ino)
+static int vtfs_add_name(struct inode *parent, const char *name,
+                         struct inode *inode)
 {
     struct vtfs_state *state = parent->i_sb->s_fs_info;
     struct vtfs_entry *entry;
 
     entry = kmalloc(sizeof(*entry), GFP_KERNEL);
     if (!entry)
-        return ERR_PTR(-ENOMEM);
+        return -ENOMEM;
 
     if (strscpy(entry->name, name, sizeof(entry->name)) < 0) {
         kfree(entry);
-        return ERR_PTR(-ENAMETOOLONG);
+        return -ENAMETOOLONG;
     }
 
-    entry->inode = vtfs_child_inode(parent, mode, ino);
-    if (!entry->inode) {
-        kfree(entry);
-        return ERR_PTR(-ENOMEM);
-    }
-
+    ihold(inode);
+    entry->inode = inode;
     entry->parent_ino = parent->i_ino;
+    entry->dir_pos = state->next_dir_pos++;
     list_add_tail(&entry->link, &state->entries);
-    return entry->inode;
+    return 0;
+}
+
+static struct inode *vtfs_add_entry(struct inode *parent, const char *name,
+                                    umode_t mode, unsigned long ino)
+{
+    struct inode *inode = vtfs_child_inode(parent, mode, ino);
+    int error;
+
+    if (!inode)
+        return ERR_PTR(-ENOMEM);
+
+    error = vtfs_add_name(parent, name, inode);
+    iput(inode);
+    if (error)
+        return ERR_PTR(error);
+
+    return inode;
 }
 
 static void vtfs_drop_entry(struct vtfs_entry *entry)
@@ -231,11 +247,11 @@ static int vtfs_iterate(struct file *file, struct dir_context *ctx)
         unsigned long ino = entry->inode->i_ino;
         unsigned char type = S_ISDIR(entry->inode->i_mode) ? DT_DIR : DT_REG;
 
-        if (entry->parent_ino != dir->i_ino || ino < ctx->pos)
+        if (entry->parent_ino != dir->i_ino || entry->dir_pos < ctx->pos)
             continue;
         if (!dir_emit(ctx, entry->name, strlen(entry->name), ino, type))
             break;
-        ctx->pos = ino + 1;
+        ctx->pos = entry->dir_pos + 1;
     }
     mutex_unlock(&state->lock);
     return 0;
@@ -310,6 +326,38 @@ static struct dentry *vtfs_mkdir(struct mnt_idmap *idmap, struct inode *parent,
     return error ? ERR_PTR(error) : NULL;
 }
 
+static int vtfs_link(struct dentry *old, struct inode *parent,
+                     struct dentry *child)
+{
+    struct vtfs_state *state = parent->i_sb->s_fs_info;
+    struct inode *inode = d_inode(old);
+    const char *name = child->d_name.name;
+    int error;
+
+    if (!S_ISREG(inode->i_mode))
+        return -EPERM;
+
+    mutex_lock(&state->lock);
+    if (vtfs_find(state, parent->i_ino, name)) {
+        error = -EEXIST;
+        goto out;
+    }
+
+    error = vtfs_add_name(parent, name, inode);
+    if (error)
+        goto out;
+
+    inc_nlink(inode);
+    inode_set_ctime_current(inode);
+    inode_set_mtime_to_ts(parent, inode_set_ctime_current(parent));
+    ihold(inode);
+    d_instantiate(child, inode);
+
+out:
+    mutex_unlock(&state->lock);
+    return error;
+}
+
 static int vtfs_unlink(struct inode *parent, struct dentry *child)
 {
     struct vtfs_state *state = parent->i_sb->s_fs_info;
@@ -358,6 +406,7 @@ out:
 static const struct inode_operations vtfs_dir_inode_ops = {
     .lookup = vtfs_lookup,
     .create = vtfs_create,
+    .link = vtfs_link,
     .unlink = vtfs_unlink,
     .mkdir = vtfs_mkdir,
     .rmdir = vtfs_rmdir,
@@ -376,6 +425,7 @@ static int vtfs_fill_super(struct super_block *sb, struct fs_context *fc)
     INIT_LIST_HEAD(&state->entries);
     mutex_init(&state->lock);
     state->next_ino = 1003;
+    state->next_dir_pos = 2;
     sb->s_fs_info = state;
 
     sb->s_op = &vtfs_super_ops;
